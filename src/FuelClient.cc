@@ -260,7 +260,7 @@ FuelClient::FuelClient(const ClientConfig &_config, const Rest &_rest)
 # pragma warning(push)
 # pragma warning(disable: 4996)
 #endif
-  this->dataPtr->cache = std::make_unique<LocalCache>(&(this->dataPtr->config));
+  this->dataPtr->cache.reset(new LocalCache(&(this->dataPtr->config)));
 #ifndef _WIN32
 # pragma GCC diagnostic pop
 #else
