@@ -99,24 +99,12 @@ test_sources = glob(
         "GZ_BAZEL": "1",
         "GZ_BAZEL_PATH": "fuel_tools",
     },
-    # @libzip is built with rules_foreign_cc and does not pass layering_check.
-    features = ["-layering_check"] if src == "src/Zip_TEST.cc" else [],
     deps = [
-<<<<<<< HEAD
         ":fuel_tools",
         GZ_ROOT + "common/testing",
         "@gtest",
         "@gtest//:gtest_main",
-    ],
-=======
-        ":gz-fuel-tools",
-        "@googletest//:gtest",
-        "@googletest//:gtest_main",
-        "@gz-common",
-        "@gz-common//testing",
-        "@gz-utils//:ExtraTestMacros",
-    ] + (["@libzip"] if src == "src/Zip_TEST.cc" else []),
->>>>>>> 509b5da (Enforce extraction containment and safe streaming in Zip::Extract (#541))
+    ] + (["@zip"] if src == "src/Zip_TEST.cc" else []),
 ) for src in test_sources]
 
 add_lint_tests()
