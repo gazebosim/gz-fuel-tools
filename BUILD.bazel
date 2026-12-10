@@ -101,6 +101,8 @@ test_sources = glob(
     env = {
         "GZ_BAZEL": "1",
     },
+    # @libzip is built with rules_foreign_cc and does not pass layering_check.
+    features = ["-layering_check"] if src == "src/Zip_TEST.cc" else [],
     deps = [
         ":gz-fuel-tools",
         "@googletest//:gtest",
@@ -108,5 +110,5 @@ test_sources = glob(
         "@gz-common",
         "@gz-common//testing",
         "@gz-utils//:ExtraTestMacros",
-    ],
+    ] + (["@libzip"] if src == "src/Zip_TEST.cc" else []),
 ) for src in test_sources]
