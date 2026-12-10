@@ -108,5 +108,5 @@ test_sources = glob(
         "@gz-common",
         "@gz-common//testing",
         "@gz-utils//:ExtraTestMacros",
-    ],
+    ] + (["@libzip"] if src == "src/Zip_TEST.cc" else []),
 ) for src in test_sources]
