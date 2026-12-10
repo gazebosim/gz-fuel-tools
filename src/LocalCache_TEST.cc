@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <gz/common/Console.hh>
@@ -28,6 +29,7 @@
 #include "gz/fuel_tools/ClientConfig.hh"
 #include "gz/fuel_tools/Helpers.hh"
 #include "gz/fuel_tools/WorldIdentifier.hh"
+#include "gz/fuel_tools/Zip.hh"
 
 #include "LocalCache.hh"
 
@@ -456,4 +458,100 @@ TEST_F(LocalCacheTest, MatchingWorld)
   bogus3.SetOwner("trudy");
   bogus3.SetName("tm3");
   EXPECT_FALSE(cache.MatchingWorld(bogus3));
+}
+
+/////////////////////////////////////////////////
+/// \brief Create the bytes of a zip archive whose first entries are valid
+/// but whose last entry fails libzip's CRC check, so that Zip::Extract
+/// writes some files to disk before failing.
+/// \param[in] _workDir Scratch directory to build the archive in.
+/// \return The archive contents, or an empty string on failure.
+std::string partiallyCorruptZipData(const std::string &_workDir)
+{
+  auto srcDir = common::joinPaths(_workDir, "corrupt_src");
+  if (!common::createDirectories(srcDir))
+    return "";
+  for (const std::string name : {"model.config", "a.txt", "b.txt"})
+  {
+    std::ofstream f(common::joinPaths(srcDir, name));
+    f << "content of " << name;
+  }
+
+  auto zipPath = common::joinPaths(_workDir, "corrupt.zip");
+  if (!Zip::Compress(srcDir, zipPath))
+    return "";
+
+  std::ifstream in(zipPath, std::ios::binary);
+  std::string raw((std::istreambuf_iterator<char>(in)),
+                  std::istreambuf_iterator<char>());
+
+  // Flip the CRC-32 (offset 16) of the last central directory entry.
+  auto pos = raw.rfind(std::string("PK\x01\x02", 4));
+  if (pos == std::string::npos || pos + 16 >= raw.size())
+    return "";
+  raw[pos + 16] = static_cast<char>(raw[pos + 16] ^ 0xFF);
+  return raw;
+}
+
+/////////////////////////////////////////////////
+/// \brief A model whose archive fails to extract must not leave a partially
+/// extracted directory in the cache.
+TEST_F(LocalCacheTest, SaveModelRemovesPartialExtraction)
+{
+  ClientConfig conf;
+  conf.SetCacheLocation(common::joinPaths(common::cwd(), "test_cache"));
+  LocalCache cache(&conf);
+
+  auto data = partiallyCorruptZipData(common::cwd());
+  ASSERT_FALSE(data.empty());
+
+  ServerConfig srv;
+  srv.SetUrl(common::URI("http://localhost:8007/", true));
+  ModelIdentifier id;
+  id.SetServer(srv);
+  id.SetOwner("alice");
+  id.SetName("corrupt_model");
+  id.SetVersion(1);
+
+  auto versionedDir = common::joinPaths(conf.CacheLocation(),
+      id.UniqueName(), id.VersionStr());
+
+  EXPECT_FALSE(cache.SaveModel(id, data, false));
+  EXPECT_FALSE(common::exists(versionedDir));
+
+  // A failed overwrite must not leave partial content behind either.
+  ASSERT_TRUE(common::createDirectories(versionedDir));
+  EXPECT_FALSE(cache.SaveModel(id, data, true));
+  EXPECT_FALSE(common::exists(versionedDir));
+
+  EXPECT_FALSE(cache.MatchingModel(id));
+}
+
+/////////////////////////////////////////////////
+/// \brief A world whose archive fails to extract must not leave a partially
+/// extracted directory in the cache.
+TEST_F(LocalCacheTest, SaveWorldRemovesPartialExtraction)
+{
+  ClientConfig conf;
+  conf.SetCacheLocation(common::joinPaths(common::cwd(), "test_cache"));
+  LocalCache cache(&conf);
+
+  auto data = partiallyCorruptZipData(common::cwd());
+  ASSERT_FALSE(data.empty());
+
+  ServerConfig srv;
+  srv.SetUrl(common::URI("http://localhost:8007/", true));
+  WorldIdentifier id;
+  id.SetServer(srv);
+  id.SetOwner("alice");
+  id.SetName("corrupt_world");
+  id.SetVersion(1);
+
+  auto versionedDir = common::joinPaths(conf.CacheLocation(),
+      id.UniqueName(), id.VersionStr());
+
+  EXPECT_FALSE(cache.SaveWorld(id, data, false));
+  EXPECT_FALSE(common::exists(versionedDir));
+
+  EXPECT_FALSE(cache.MatchingWorld(id));
 }

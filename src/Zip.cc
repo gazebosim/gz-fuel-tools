@@ -18,9 +18,13 @@
 #include <sys/stat.h>
 #include <zip.h>
 
-#include <iostream>
+#include <array>
+#include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <stdexcept>
 #include <string>
+#include <system_error>
 
 #include <gz/common/Console.hh>
 #include <gz/common/Filesystem.hh>
@@ -30,6 +34,64 @@
 using namespace gz;
 using namespace fuel_tools;
 
+namespace {
+/////////////////////////////////////////////////
+/// \brief Check that an extraction target stays inside the destination
+/// directory, preventing "zip-slip" path-traversal (CWE-22) writes from a
+/// malicious archive entry (e.g. one named "../../../etc/foo").
+/// \param[in] _root The directory entries are being extracted into.
+/// \param[in] _target The exact path that will subsequently be created or
+/// opened (e.g. joinPaths(_root, entryName)).
+/// \return True if _target is _root itself or lies inside it; false if
+/// either path cannot be resolved.
+/// The existing part of each path is resolved with weakly_canonical, so a
+/// pre-existing symlinked directory under _root that points outside it is
+/// rejected. This is a check-then-use test: it does not guard against the
+/// filesystem changing between this call and the write (TOCTOU).
+bool isInsideDirectory(const std::string &_root, const std::string &_target)
+{
+  namespace fs = std::filesystem;
+
+  // Absolute, symlink-resolved, normalized form of _path; empty on failure.
+  // Converting the string to fs::path can throw (e.g. on Windows when the
+  // entry name contains bytes the active code page cannot represent), so
+  // treat any exception as an unresolvable path.
+  auto resolve = [](const std::string &_path)
+  {
+    try
+    {
+      std::error_code ec;
+      fs::path p = fs::absolute(fs::path(_path), ec);
+      if (!ec)
+        p = fs::weakly_canonical(p, ec);
+      if (ec)
+      {
+        gzerr << "Unable to resolve path [" << _path << "]: " << ec.message()
+              << std::endl;
+        return fs::path();
+      }
+      return p.lexically_normal();
+    }
+    catch (const std::exception &_e)
+    {
+      gzerr << "Unable to resolve path [" << _path << "]: " << _e.what()
+            << std::endl;
+      return fs::path();
+    }
+  };
+
+  const fs::path root = resolve(_root);
+  const fs::path target = resolve(_target);
+  if (root.empty() || target.empty())
+    return false;
+
+  // lexically_relative yields a path beginning with ".." when target escapes
+  // root, and an empty path when the two have different root names (e.g. a
+  // different Windows drive). Both cases are rejected.
+  const fs::path rel = target.lexically_relative(root);
+  return !rel.empty() && rel.begin()->string() != "..";
+}
+}  // namespace
 
 /////////////////////////////////////////////////
 bool CompressFile(zip *_archive, const std::string &_file,
@@ -136,9 +198,29 @@ bool Zip::Extract(const std::string &_src,
       continue;
     }
 
+    if (!(sb.valid & ZIP_STAT_NAME) || !sb.name)
+    {
+      gzerr << "Archive entry at index " << i << " has no valid name"
+            << std::endl;
+      zip_close(archive);
+      return false;
+    }
+
     auto entryname = std::string(sb.name);
     common::changeFromUnixPath(entryname);
     std::string dst = gz::common::joinPaths(_dst, entryname);
+
+    // Reject entries whose joined path (joinPaths collapses "..") or resolved
+    // symlinks land outside _dst. Abort the whole extraction; entries already
+    // written are left on disk.
+    if (!isInsideDirectory(_dst, dst))
+    {
+      gzerr << "Refusing to extract archive entry [" << sb.name << "] to ["
+            << dst << "]: path escapes the extraction directory [" << _dst
+            << "]" << std::endl;
+      zip_close(archive);
+      return false;
+    }
 
     // Check if the entryname contains a / at the end. if so it's a directory
     auto pos = entryname.rfind(gz::common::separator(""));
@@ -148,9 +230,34 @@ bool Zip::Extract(const std::string &_src,
       {
         gzerr << "Error creating directory [" << dst << "]. "
                << "Do you have the right permissions?" << std::endl;
+        zip_close(archive);
         return false;
       }
       continue;
+    }
+
+    // weakly_canonical cannot resolve a dangling symlink, and opening one
+    // creates its target wherever it points. Never write through a symlink.
+    std::error_code ec;
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(dst, ec)))
+    {
+      gzerr << "Refusing to extract archive entry [" << sb.name
+            << "] through symlink [" << dst << "]" << std::endl;
+      zip_close(archive);
+      return false;
+    }
+
+    // Archives are not required to contain an entry for every parent
+    // directory, so make sure it exists before opening the file. dst was
+    // checked above to lie inside _dst, so its parent does too.
+    const std::string parentDir = gz::common::parentPath(dst);
+    if (!gz::common::isDirectory(parentDir) &&
+        !gz::common::createDirectories(parentDir))
+    {
+      gzerr << "Error creating directory [" << parentDir << "]. "
+             << "Do you have the right permissions?" << std::endl;
+      zip_close(archive);
+      return false;
     }
 
     // Create and write the files.
@@ -161,28 +268,37 @@ bool Zip::Extract(const std::string &_src,
       continue;
     }
 
-    std::ofstream file(dst);
-    int readSize = sb.size;
-    char *buf = new char[readSize];
-    int len = zip_fread(zf, buf, readSize);
+    // Stream in fixed-size chunks rather than allocating sb.size bytes up
+    // front: the size comes from the untrusted archive header. Open in binary
+    // mode so Windows does not translate '\n' to "\r\n".
+    std::ofstream file(dst, std::ios::binary);
+    std::array<char, 8192> buf;
+    zip_int64_t len = 0;
+    while (file && (len = zip_fread(zf, buf.data(), buf.size())) > 0)
+      file.write(buf.data(), len);
+    // close() flushes the buffered tail, so check for write errors after it.
+    file.close();
 
-    if (len <= 0)
-      gzerr << "Error reading " << sb.name << std::endl;
-    else
+    // Reading to the end runs libzip's CRC check; a corrupt or truncated
+    // entry must not be reported as a successful extraction.
+    if (len < 0)
     {
-      file.write(buf, len);
-      if (file.fail())
-      {
-        gzerr << "Failed to write file [" << dst << "]" << std::endl;
-      }
-      else
-      {
-        gzdbg << "Created file [" << dst << "]" << std::endl;
-      }
+      gzerr << "Error reading " << sb.name << ": " << zip_file_strerror(zf)
+            << std::endl;
+      zip_fclose(zf);
+      zip_close(archive);
+      return false;
     }
 
-    delete[] buf;
-    file.close();
+    if (file.fail())
+    {
+      gzerr << "Failed to write file [" << dst << "]" << std::endl;
+      zip_fclose(zf);
+      zip_close(archive);
+      return false;
+    }
+
+    gzdbg << "Created file [" << dst << "]" << std::endl;
     zip_fclose(zf);
   }
 
