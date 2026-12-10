@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 
@@ -52,19 +53,31 @@ bool isInsideDirectory(const std::string &_root, const std::string &_target)
   namespace fs = std::filesystem;
 
   // Absolute, symlink-resolved, normalized form of _path; empty on failure.
+  // Converting the string to fs::path can throw (e.g. on Windows when the
+  // entry name contains bytes the active code page cannot represent), so
+  // treat any exception as an unresolvable path.
   auto resolve = [](const std::string &_path)
   {
-    std::error_code ec;
-    fs::path p = fs::absolute(_path, ec);
-    if (!ec)
-      p = fs::weakly_canonical(p, ec);
-    if (ec)
+    try
     {
-      gzerr << "Unable to resolve path [" << _path << "]: " << ec.message()
+      std::error_code ec;
+      fs::path p = fs::absolute(fs::path(_path), ec);
+      if (!ec)
+        p = fs::weakly_canonical(p, ec);
+      if (ec)
+      {
+        gzerr << "Unable to resolve path [" << _path << "]: " << ec.message()
+              << std::endl;
+        return fs::path();
+      }
+      return p.lexically_normal();
+    }
+    catch (const std::exception &_e)
+    {
+      gzerr << "Unable to resolve path [" << _path << "]: " << _e.what()
             << std::endl;
       return fs::path();
     }
-    return p.lexically_normal();
   };
 
   const fs::path root = resolve(_root);
@@ -234,6 +247,19 @@ bool Zip::Extract(const std::string &_src,
       return false;
     }
 
+    // Archives are not required to contain an entry for every parent
+    // directory, so make sure it exists before opening the file. dst was
+    // checked above to lie inside _dst, so its parent does too.
+    const std::string parentDir = gz::common::parentPath(dst);
+    if (!gz::common::isDirectory(parentDir) &&
+        !gz::common::createDirectories(parentDir))
+    {
+      gzerr << "Error creating directory [" << parentDir << "]. "
+             << "Do you have the right permissions?" << std::endl;
+      zip_close(archive);
+      return false;
+    }
+
     // Create and write the files.
     zip_file * zf = zip_fopen_index(archive, i, 0);
     if (!zf)
@@ -265,10 +291,14 @@ bool Zip::Extract(const std::string &_src,
     }
 
     if (file.fail())
+    {
       gzerr << "Failed to write file [" << dst << "]" << std::endl;
-    else
-      gzdbg << "Created file [" << dst << "]" << std::endl;
+      zip_fclose(zf);
+      zip_close(archive);
+      return false;
+    }
 
+    gzdbg << "Created file [" << dst << "]" << std::endl;
     zip_fclose(zf);
   }
 
