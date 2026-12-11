@@ -138,12 +138,62 @@ bool createNewEmptyFile(const std::string &_filename)
 #endif
 
 #include <gtest/gtest.h>
+#include <zip.h>
+
+#include <fstream>
+#include <utility>
+#include <vector>
+
 #include <gz/common/Console.hh>
 #include <gz/common/Filesystem.hh>
 #include "gz/fuel_tools/Zip.hh"
 
 using namespace gz;
 using namespace fuel_tools;
+
+namespace {
+/////////////////////////////////////////////////
+/// \brief Helper to craft a zip archive with arbitrary raw entry names.
+/// Directory entries end with '/'.
+/// \param[in] _nameEncoding libzip flag describing the entry name encoding.
+/// Use ZIP_FL_ENC_RAW to store names that are not valid UTF-8.
+bool createRawZip(const std::string &_zipPath,
+    const std::vector<std::pair<std::string, std::string>> &_entries,
+    zip_flags_t _nameEncoding = ZIP_FL_ENC_UTF_8)
+{
+  int err = 0;
+  zip *archive = zip_open(_zipPath.c_str(), ZIP_CREATE | ZIP_TRUNCATE, &err);
+  if (!archive)
+    return false;
+
+  for (const auto &[name, content] : _entries)
+  {
+    if (!name.empty() && name.back() == '/')
+    {
+      if (zip_dir_add(archive, name.c_str(), _nameEncoding) < 0)
+      {
+        zip_discard(archive);
+        return false;
+      }
+    }
+    else
+    {
+      zip_source_t *src = zip_source_buffer(
+          archive, content.data(), content.size(), 0);
+      if (!src || zip_file_add(archive, name.c_str(), src,
+                               _nameEncoding) < 0)
+      {
+        if (src)
+          zip_source_free(src);
+        zip_discard(archive);
+        return false;
+      }
+    }
+  }
+
+  return zip_close(archive) == 0;
+}
+}  // namespace
 
 /////////////////////////////////////////////////
 class ZipTest : public ::testing::Test
@@ -193,5 +243,305 @@ TEST_F(ZipTest, CompressAndExtract)
   EXPECT_TRUE(gz::common::exists(extractOutFile));
 
   // Clean.
+  gz::common::removeAll(newTempDir);
+}
+
+/////////////////////////////////////////////////
+/// \brief Test that Zip::Extract rejects path traversal (zip-slip) entries.
+TEST_F(ZipTest, ExtractRejectsPathTraversal)
+{
+  std::string newTempDir;
+  ASSERT_TRUE(createAndSwitchToTempDir(newTempDir));
+
+  auto extractDir = gz::common::joinPaths(newTempDir, "extract");
+  ASSERT_TRUE(gz::common::createDirectories(extractDir));
+
+  // 1. Direct parent traversal file entry.
+  {
+    auto zipPath = gz::common::joinPaths(newTempDir, "traversal.zip");
+    ASSERT_TRUE(createRawZip(zipPath, {
+      {"../escaped.txt", "pwned"},
+    }));
+    EXPECT_FALSE(Zip::Extract(zipPath, extractDir));
+    EXPECT_FALSE(gz::common::exists(
+        gz::common::joinPaths(newTempDir, "escaped.txt")));
+  }
+
+  // 2. Nested traversal (enters subdir then climbs out).
+  {
+    auto zipPath = gz::common::joinPaths(newTempDir, "nested_traversal.zip");
+    ASSERT_TRUE(createRawZip(zipPath, {
+      {"sub/", ""},
+      {"sub/../../escaped_nested.txt", "pwned"},
+    }));
+    EXPECT_FALSE(Zip::Extract(zipPath, extractDir));
+    EXPECT_FALSE(gz::common::exists(
+        gz::common::joinPaths(newTempDir, "escaped_nested.txt")));
+  }
+
+  // 3. Traversal directory entry.
+  {
+    auto zipPath = gz::common::joinPaths(newTempDir, "dir_traversal.zip");
+    ASSERT_TRUE(createRawZip(zipPath, {
+      {"../escaped_dir/", ""},
+    }));
+    EXPECT_FALSE(Zip::Extract(zipPath, extractDir));
+    EXPECT_FALSE(gz::common::exists(
+        gz::common::joinPaths(newTempDir, "escaped_dir")));
+  }
+
+  // 4. Sibling directory sharing the destination path prefix.
+  {
+    auto siblingDir = gz::common::joinPaths(newTempDir, "extract_sibling");
+    ASSERT_TRUE(gz::common::createDirectories(siblingDir));
+    auto zipPath = gz::common::joinPaths(newTempDir, "sibling_traversal.zip");
+    ASSERT_TRUE(createRawZip(zipPath, {
+      {"../extract_sibling/escaped.txt", "pwned"},
+    }));
+    EXPECT_FALSE(Zip::Extract(zipPath, extractDir));
+    EXPECT_FALSE(gz::common::exists(
+        gz::common::joinPaths(siblingDir, "escaped.txt")));
+  }
+
+  // 5. Deep parent traversal.
+  {
+    const std::string entry =
+        "../../../../../../../../tmp/gz_zipslip_deep_test.txt";
+    auto zipPath = gz::common::joinPaths(newTempDir, "deep_traversal.zip");
+    ASSERT_TRUE(createRawZip(zipPath, {{entry, "pwned"}}));
+    EXPECT_FALSE(Zip::Extract(zipPath, extractDir));
+    // Where the entry would land if the check were missing.
+    EXPECT_FALSE(gz::common::exists(gz::common::joinPaths(extractDir, entry)));
+  }
+
+  // 6. Absolute path entry must never write outside extractDir.
+  {
+    auto escapedAbs = gz::common::joinPaths(newTempDir, "escaped_abs.txt");
+    auto zipPath = gz::common::joinPaths(newTempDir, "abs_entry.zip");
+    ASSERT_TRUE(createRawZip(zipPath, {
+      {escapedAbs, "pwned"},
+    }));
+    // joinPaths strips the leading separator on POSIX, re-rooting the entry
+    // under extractDir instead of rejecting it, so the return value is
+    // platform dependent; only assert nothing was written at escapedAbs.
+    Zip::Extract(zipPath, extractDir);
+    EXPECT_FALSE(gz::common::exists(escapedAbs));
+  }
+
+  gz::common::removeAll(newTempDir);
+}
+
+#ifndef _WIN32
+/////////////////////////////////////////////////
+/// \brief Test that Zip::Extract rejects writes through a symlinked parent
+/// pointing outside the destination directory.
+TEST_F(ZipTest, ExtractRejectsSymlinkEscape)
+{
+  std::string newTempDir;
+  ASSERT_TRUE(createAndSwitchToTempDir(newTempDir));
+
+  auto extractDir = gz::common::joinPaths(newTempDir, "extract");
+  auto outsideDir = gz::common::joinPaths(newTempDir, "outside");
+  ASSERT_TRUE(gz::common::createDirectories(extractDir));
+  ASSERT_TRUE(gz::common::createDirectories(outsideDir));
+
+  auto linkPath = gz::common::joinPaths(extractDir, "escape_link");
+  ASSERT_EQ(0, symlink(outsideDir.c_str(), linkPath.c_str()));
+
+  auto zipPath = gz::common::joinPaths(newTempDir, "symlink_escape.zip");
+  ASSERT_TRUE(createRawZip(zipPath, {
+    {"escape_link/escaped.txt", "pwned"},
+  }));
+
+  EXPECT_FALSE(Zip::Extract(zipPath, extractDir));
+  EXPECT_FALSE(gz::common::exists(
+      gz::common::joinPaths(outsideDir, "escaped.txt")));
+
+  // A dangling symlink as the entry itself: weakly_canonical cannot resolve
+  // it, and opening it would create its target outside extractDir.
+  auto outsideFile = gz::common::joinPaths(outsideDir, "created.txt");
+  ASSERT_EQ(0, symlink(outsideFile.c_str(),
+      gz::common::joinPaths(extractDir, "model.sdf").c_str()));
+  ASSERT_TRUE(createRawZip(zipPath, {{"model.sdf", "pwned"}}));
+  EXPECT_FALSE(Zip::Extract(zipPath, extractDir));
+  EXPECT_FALSE(gz::common::exists(outsideFile));
+
+  gz::common::removeAll(newTempDir);
+}
+#endif
+
+/////////////////////////////////////////////////
+/// \brief Test that an entry failing libzip's CRC check fails the extraction.
+TEST_F(ZipTest, ExtractRejectsCorruptEntry)
+{
+  std::string newTempDir;
+  ASSERT_TRUE(createAndSwitchToTempDir(newTempDir));
+
+  auto zipPath = gz::common::joinPaths(newTempDir, "corrupt.zip");
+  ASSERT_TRUE(createRawZip(zipPath, {{"data.txt", "some content"}}));
+
+  // Flip the CRC-32 stored in the central directory entry (offset 16 from
+  // its "PK\1\2" signature); libzip reports the mismatch at end of read.
+  {
+    std::fstream f(zipPath, std::ios::in | std::ios::out | std::ios::binary);
+    std::string raw((std::istreambuf_iterator<char>(f)),
+                    std::istreambuf_iterator<char>());
+    auto pos = raw.find(std::string("PK\x01\x02", 4));
+    ASSERT_NE(std::string::npos, pos);
+    f.seekp(pos + 16);
+    f.put(static_cast<char>(raw[pos + 16] ^ 0xFF));
+  }
+
+  auto extractDir = gz::common::joinPaths(newTempDir, "out");
+  ASSERT_TRUE(gz::common::createDirectories(extractDir));
+  EXPECT_FALSE(Zip::Extract(zipPath, extractDir));
+
+  gz::common::removeAll(newTempDir);
+}
+
+/////////////////////////////////////////////////
+/// \brief Test multi-chunk binary streaming and trailing-slash destination.
+TEST_F(ZipTest, ExtractBinaryStreamingAndTrailingSlash)
+{
+  std::string newTempDir;
+  ASSERT_TRUE(createAndSwitchToTempDir(newTempDir));
+
+  // Payload spans several read chunks and contains every byte value (incl.
+  // NUL, CR, LF), so a single-read truncation or text-mode newline
+  // translation would corrupt it.
+  std::string payload;
+  payload.reserve(20000);
+  for (int i = 0; i < 20000; ++i)
+    payload.push_back(static_cast<char>(i % 256));
+
+  auto zipPath = gz::common::joinPaths(newTempDir, "binary.zip");
+  ASSERT_TRUE(createRawZip(zipPath, {
+    {"sub/", ""},
+    {"sub/data.bin", payload},
+  }));
+
+  // Destination does not exist yet and has a trailing separator.
+  auto extractDir = gz::common::joinPaths(newTempDir, "out") +
+                    gz::common::separator("");
+  EXPECT_TRUE(Zip::Extract(zipPath, extractDir));
+
+  auto extractedFile = gz::common::joinPaths(extractDir, "sub", "data.bin");
+  ASSERT_TRUE(gz::common::exists(extractedFile));
+
+  std::ifstream in(extractedFile, std::ios::binary);
+  std::string actual((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+  EXPECT_EQ(payload, actual);
+
+  gz::common::removeAll(newTempDir);
+}
+
+/////////////////////////////////////////////////
+/// \brief Archives are not required to contain an entry for every parent
+/// directory; Extract must create the missing ones itself.
+TEST_F(ZipTest, ExtractCreatesMissingParentDirectories)
+{
+  std::string newTempDir;
+  ASSERT_TRUE(createAndSwitchToTempDir(newTempDir));
+
+  auto zipPath = gz::common::joinPaths(newTempDir, "no_dir_entries.zip");
+  ASSERT_TRUE(createRawZip(zipPath, {
+    {"top.txt", "top"},
+    {"a/b/c/deep.txt", "deep"},
+  }));
+
+  auto extractDir = gz::common::joinPaths(newTempDir, "out");
+  ASSERT_TRUE(gz::common::createDirectories(extractDir));
+  EXPECT_TRUE(Zip::Extract(zipPath, extractDir));
+
+  auto deepFile = gz::common::joinPaths(extractDir, "a", "b", "c", "deep.txt");
+  ASSERT_TRUE(gz::common::isFile(deepFile));
+  std::ifstream in(deepFile, std::ios::binary);
+  std::string actual((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+  EXPECT_EQ("deep", actual);
+  EXPECT_TRUE(gz::common::isFile(gz::common::joinPaths(extractDir, "top.txt")));
+
+  gz::common::removeAll(newTempDir);
+}
+
+/////////////////////////////////////////////////
+/// \brief A file that cannot be opened for writing must fail the extraction
+/// and stop processing the remaining entries.
+TEST_F(ZipTest, ExtractFailsWhenFileCannotBeWritten)
+{
+  std::string newTempDir;
+  ASSERT_TRUE(createAndSwitchToTempDir(newTempDir));
+
+  auto zipPath = gz::common::joinPaths(newTempDir, "write_error.zip");
+  ASSERT_TRUE(createRawZip(zipPath, {
+    {"blocked.txt", "content"},
+    {"after.txt", "content"},
+  }));
+
+  auto extractDir = gz::common::joinPaths(newTempDir, "out");
+  // A directory where the file should go makes opening it for write fail,
+  // independent of platform or user privileges.
+  ASSERT_TRUE(gz::common::createDirectories(
+      gz::common::joinPaths(extractDir, "blocked.txt")));
+
+  EXPECT_FALSE(Zip::Extract(zipPath, extractDir));
+  EXPECT_FALSE(gz::common::exists(
+      gz::common::joinPaths(extractDir, "after.txt")));
+
+  gz::common::removeAll(newTempDir);
+}
+
+/////////////////////////////////////////////////
+/// \brief A parent directory that cannot be created (a regular file is in
+/// the way) must fail the extraction.
+TEST_F(ZipTest, ExtractFailsWhenParentDirectoryCannotBeCreated)
+{
+  std::string newTempDir;
+  ASSERT_TRUE(createAndSwitchToTempDir(newTempDir));
+
+  auto zipPath = gz::common::joinPaths(newTempDir, "parent_error.zip");
+  ASSERT_TRUE(createRawZip(zipPath, {
+    {"blocker/file.txt", "content"},
+  }));
+
+  auto extractDir = gz::common::joinPaths(newTempDir, "out");
+  ASSERT_TRUE(gz::common::createDirectories(extractDir));
+  {
+    std::ofstream blocker(gz::common::joinPaths(extractDir, "blocker"));
+    blocker << "not a directory";
+  }
+
+  EXPECT_FALSE(Zip::Extract(zipPath, extractDir));
+  EXPECT_TRUE(gz::common::isFile(gz::common::joinPaths(extractDir, "blocker")));
+
+  gz::common::removeAll(newTempDir);
+}
+
+/////////////////////////////////////////////////
+/// \brief Entry names that are not valid UTF-8 must never make Extract
+/// throw. On Windows converting such a name to a path can throw; the entry
+/// must then be rejected instead. On POSIX the bytes are a valid file name.
+TEST_F(ZipTest, ExtractDoesNotThrowOnInvalidEntryName)
+{
+  std::string newTempDir;
+  ASSERT_TRUE(createAndSwitchToTempDir(newTempDir));
+
+  auto zipPath = gz::common::joinPaths(newTempDir, "bad_name.zip");
+  ASSERT_TRUE(createRawZip(zipPath, {
+    {std::string("bad_\xff\xfe_name.txt"), "content"},
+  }, ZIP_FL_ENC_RAW));
+
+  auto extractDir = gz::common::joinPaths(newTempDir, "out");
+  ASSERT_TRUE(gz::common::createDirectories(extractDir));
+
+  bool result = false;
+  EXPECT_NO_THROW(result = Zip::Extract(zipPath, extractDir));
+#ifdef _WIN32
+  (void)result;
+#else
+  EXPECT_TRUE(result);
+#endif
+
   gz::common::removeAll(newTempDir);
 }
