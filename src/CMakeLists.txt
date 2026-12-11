@@ -74,6 +74,7 @@ gz_build_tests(TYPE UNIT
                   gz-common${GZ_COMMON_VER}::gz-common${GZ_COMMON_VER}
                   gz-common${GZ_COMMON_VER}::testing
                   TINYXML2::TINYXML2
+                  ZIP::ZIP
 )
 
 # Some tests download simulation assets, which can take longer than the

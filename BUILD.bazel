@@ -104,7 +104,7 @@ test_sources = glob(
         GZ_ROOT + "common/testing",
         "@gtest",
         "@gtest//:gtest_main",
-    ],
+    ] + (["@zip"] if src == "src/Zip_TEST.cc" else []),
 ) for src in test_sources]
 
 add_lint_tests()
