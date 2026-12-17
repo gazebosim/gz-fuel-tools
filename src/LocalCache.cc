@@ -417,6 +417,12 @@ bool LocalCache::SaveModel(
   if (!Zip::Extract(zipFile, modelVersionedDir))
   {
     ignerr << "Unable to unzip [" << zipFile << "]" << std::endl;
+    // Don't leave a partially extracted entry in the cache, where it would
+    // later be treated as a valid download.
+    if (!common::removeAll(modelVersionedDir))
+    {
+      ignwarn << "Unable to remove [" << modelVersionedDir << "]" << std::endl;
+    }
     return false;
   }
 
@@ -769,6 +775,12 @@ bool LocalCache::SaveWorld(
   if (!Zip::Extract(zipFile, worldVersionedDir))
   {
     ignerr << "Unable to unzip [" << zipFile << "]" << std::endl;
+    // Don't leave a partially extracted entry in the cache, where it would
+    // later be treated as a valid download.
+    if (!common::removeAll(worldVersionedDir))
+    {
+      ignwarn << "Unable to remove [" << worldVersionedDir << "]" << std::endl;
+    }
     return false;
   }
 

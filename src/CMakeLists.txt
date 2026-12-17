@@ -71,6 +71,7 @@ ign_build_tests(TYPE UNIT
                   ignition-cmake${IGN_CMAKE_VER}::utilities
                   ignition-common${IGN_COMMON_MAJOR_VER}::ignition-common${IGN_COMMON_MAJOR_VER}
                   TINYXML2::TINYXML2
+                  ZIP::ZIP
 )
 
 # Some tests download simulation assets, which can take longer than the
