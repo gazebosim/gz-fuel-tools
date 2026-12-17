@@ -368,6 +368,73 @@ TEST_F(ZipTest, ExtractRejectsSymlinkEscape)
 
   gz::common::removeAll(newTempDir);
 }
+
+/////////////////////////////////////////////////
+/// \brief Test that ".." after a directory that does not exist yet cannot
+/// bypass the containment check. Such a path only resolves once Extract has
+/// created that directory, so the check must see the normalized path that
+/// is written. gz-common's joinPaths skips normalization when a path
+/// contains "://", and ign-common4's never normalizes, so each case uses
+/// both spellings and a different missing directory.
+TEST_F(ZipTest, ExtractRejectsDotDotThroughMissingDirectory)
+{
+  std::string newTempDir;
+  ASSERT_TRUE(createAndSwitchToTempDir(newTempDir));
+
+  auto extractDir = gz::common::joinPaths(newTempDir, "extract");
+  auto outsideDir = gz::common::joinPaths(newTempDir, "outside");
+  ASSERT_TRUE(gz::common::createDirectories(extractDir));
+  ASSERT_TRUE(gz::common::createDirectories(outsideDir));
+  ASSERT_EQ(0, symlink(outsideDir.c_str(),
+      gz::common::joinPaths(extractDir, "escape_link").c_str()));
+  auto outsideFile = gz::common::joinPaths(outsideDir, "target.txt");
+  {
+    std::ofstream(outsideFile) << "original";
+  }
+  ASSERT_EQ(0, symlink(outsideFile.c_str(),
+      gz::common::joinPaths(extractDir, "model.sdf").c_str()));
+
+  auto zipPath = gz::common::joinPaths(newTempDir, "dotdot.zip");
+  // {missing directory name, separator before ".."}
+  for (const auto &[dir, sep] :
+       std::vector<std::pair<std::string, std::string>>{
+         {"sub", "/"}, {"url", "://"}})
+  {
+    // File and directory through a symlinked directory pointing outside.
+    ASSERT_TRUE(createRawZip(zipPath, {
+      {dir + "1" + sep + "../escape_link/escaped.txt", "pwned"}}));
+    EXPECT_FALSE(Zip::Extract(zipPath, extractDir));
+    ASSERT_TRUE(createRawZip(zipPath, {
+      {dir + "2" + sep + "../escape_link/newdir/", ""}}));
+    EXPECT_FALSE(Zip::Extract(zipPath, extractDir));
+
+    // File symlink pointing outside.
+    ASSERT_TRUE(createRawZip(zipPath, {
+      {dir + "3" + sep + "../model.sdf", "pwned"}}));
+    EXPECT_FALSE(Zip::Extract(zipPath, extractDir));
+
+    // No symlink: the entry lands inside extractDir, but the directories on
+    // the way out and back in must not be created.
+    ASSERT_TRUE(createRawZip(zipPath, {
+      {"../evil_" + dir + "/x" + sep + "../../extract/ok.txt", "ok"}}));
+    EXPECT_TRUE(Zip::Extract(zipPath, extractDir));
+    EXPECT_TRUE(gz::common::isFile(
+        gz::common::joinPaths(extractDir, "ok.txt")));
+    EXPECT_FALSE(gz::common::exists(
+        gz::common::joinPaths(newTempDir, "evil_" + dir)));
+  }
+
+  EXPECT_FALSE(gz::common::exists(
+      gz::common::joinPaths(outsideDir, "escaped.txt")));
+  EXPECT_FALSE(gz::common::exists(
+      gz::common::joinPaths(outsideDir, "newdir")));
+  std::ifstream target(outsideFile);
+  std::string content((std::istreambuf_iterator<char>(target)),
+                      std::istreambuf_iterator<char>());
+  EXPECT_EQ("original", content);
+
+  gz::common::removeAll(newTempDir);
+}
 #endif
 
 /////////////////////////////////////////////////
