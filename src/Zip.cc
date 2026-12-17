@@ -41,7 +41,7 @@ namespace {
 /// malicious archive entry (e.g. one named "../../../etc/foo").
 /// \param[in] _root The directory entries are being extracted into.
 /// \param[in] _target The exact path that will subsequently be created or
-/// opened (e.g. joinPaths(_root, entryName)).
+/// opened, already lexically normalized.
 /// \return True if _target is _root itself or lies inside it; false if
 /// either path cannot be resolved.
 /// The existing part of each path is resolved with weakly_canonical, so a
@@ -208,12 +208,25 @@ bool Zip::Extract(const std::string &_src,
 
     auto entryname = std::string(sb.name);
     common::changeFromUnixPath(entryname);
-    std::string dst = gz::common::joinPaths(_dst, entryname);
+    // joinPaths leaves ".." in paths containing "://". Normalize so the
+    // containment check and every filesystem call below see the same path:
+    // the OS would otherwise resolve "missing/.." only after
+    // createDirectories had created "missing", outside what was checked.
+    std::string dst;
+    try
+    {
+      dst = std::filesystem::path(gz::common::joinPaths(_dst, entryname))
+          .lexically_normal().string();
+    }
+    catch (const std::exception &)
+    {
+      // Left empty and rejected below, like isInsideDirectory does.
+    }
 
-    // Reject entries whose joined path (joinPaths collapses "..") or resolved
-    // symlinks land outside _dst. Abort the whole extraction; entries already
-    // written are left on disk.
-    if (!isInsideDirectory(_dst, dst))
+    // Reject entries whose normalized path or resolved symlinks land outside
+    // _dst. Abort the whole extraction; entries already written are left on
+    // disk.
+    if (dst.empty() || !isInsideDirectory(_dst, dst))
     {
       gzerr << "Refusing to extract archive entry [" << sb.name << "] to ["
             << dst << "]: path escapes the extraction directory [" << _dst
