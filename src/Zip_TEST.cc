@@ -612,3 +612,95 @@ TEST_F(ZipTest, ExtractDoesNotThrowOnInvalidEntryName)
 
   gz::common::removeAll(newTempDir);
 }
+
+/////////////////////////////////////////////////
+/// \brief Extracting into "." or "./" must write top-level files rather than
+/// creating a directory with the file's name via common::parentPath.
+TEST_F(ZipTest, ExtractToCurrentDirectory)
+{
+  std::string newTempDir;
+  ASSERT_TRUE(createAndSwitchToTempDir(newTempDir));
+
+  auto zipPath = gz::common::joinPaths(newTempDir, "dot_dst.zip");
+  ASSERT_TRUE(createRawZip(zipPath, {
+    {"top.txt", "top content"},
+    {".hidden", "dotfile"},
+    {"..prefixed", "twodot"},
+    {"sub/nested.txt", "nested"},
+  }));
+
+  const std::vector<std::pair<std::string, std::string>> cases = {
+    {"dot", "."},
+    {"dot_sep", "." + gz::common::separator("")},
+  };
+  for (const auto &[sub, dstArg] : cases)
+  {
+    auto workDir = gz::common::joinPaths(newTempDir, sub);
+    ASSERT_TRUE(gz::common::createDirectories(workDir));
+    ASSERT_TRUE(gz::common::chdir(workDir));
+
+    EXPECT_TRUE(Zip::Extract(zipPath, dstArg)) << dstArg;
+    EXPECT_TRUE(gz::common::isFile("top.txt")) << dstArg;
+    EXPECT_FALSE(gz::common::isDirectory("top.txt")) << dstArg;
+    EXPECT_TRUE(gz::common::isFile(".hidden")) << dstArg;
+    EXPECT_TRUE(gz::common::isFile("..prefixed")) << dstArg;
+    EXPECT_TRUE(gz::common::isFile(
+        gz::common::joinPaths("sub", "nested.txt"))) << dstArg;
+
+    std::ifstream in("top.txt", std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(in)),
+                        std::istreambuf_iterator<char>());
+    EXPECT_EQ("top content", content) << dstArg;
+
+    ASSERT_TRUE(gz::common::chdir(newTempDir));
+  }
+
+  gz::common::removeAll(newTempDir);
+}
+
+/////////////////////////////////////////////////
+/// \brief Non-directory entries that resolve to the destination directory
+/// itself or end in "."/".." must be rejected without creating parent
+/// directories or writing a regular file at the destination path.
+TEST_F(ZipTest, ExtractRejectsFileEntriesTargetingRootOrDot)
+{
+  std::string newTempDir;
+  ASSERT_TRUE(createAndSwitchToTempDir(newTempDir));
+
+  auto zipPath = gz::common::joinPaths(newTempDir, "non_file.zip");
+  auto newParent = gz::common::joinPaths(newTempDir, "newparent");
+  auto extractDir = gz::common::joinPaths(newParent, "extract");
+
+  const std::vector<std::string> badEntries = {
+    "../extract",
+    ".",
+    "sub/..",
+    "",
+    "sub/.",
+    "a/b/..",
+  };
+  for (const auto &entry : badEntries)
+  {
+    ASSERT_TRUE(createRawZip(zipPath, {{entry, "pwned"}})) << entry;
+    EXPECT_FALSE(Zip::Extract(zipPath, extractDir)) << entry;
+    EXPECT_FALSE(gz::common::exists(newParent)) << entry;
+  }
+
+  // A directory entry resolving to _dst itself is still allowed.
+  ASSERT_TRUE(createRawZip(zipPath, {{"./", ""}}));
+  EXPECT_TRUE(Zip::Extract(zipPath, extractDir));
+  EXPECT_TRUE(gz::common::isDirectory(extractDir));
+  EXPECT_TRUE(Zip::Extract(zipPath, extractDir));
+
+  // With extractDir already existing, non-file dot entries must still fail
+  // without creating intermediate directories.
+  for (const auto &entry : std::vector<std::string>{"sub/.", "a/b/.."})
+  {
+    ASSERT_TRUE(createRawZip(zipPath, {{entry, "pwned"}})) << entry;
+    EXPECT_FALSE(Zip::Extract(zipPath, extractDir)) << entry;
+  }
+  EXPECT_FALSE(gz::common::exists(gz::common::joinPaths(extractDir, "sub")));
+  EXPECT_FALSE(gz::common::exists(gz::common::joinPaths(extractDir, "a")));
+
+  gz::common::removeAll(newTempDir);
+}

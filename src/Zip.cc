@@ -42,13 +42,17 @@ namespace {
 /// \param[in] _root The directory entries are being extracted into.
 /// \param[in] _target The exact path that will subsequently be created or
 /// opened, already lexically normalized.
-/// \return True if _target is _root itself or lies inside it; false if
-/// either path cannot be resolved.
+/// \param[in] _allowRoot True if _target may resolve to _root itself (e.g. a
+/// directory entry such as "./"), false if _target must lie strictly inside
+/// _root (e.g. a file entry).
+/// \return True if _target lies inside _root (or is _root itself when
+/// _allowRoot is true); false if either path cannot be resolved.
 /// The existing part of each path is resolved with weakly_canonical, so a
 /// pre-existing symlinked directory under _root that points outside it is
 /// rejected. This is a check-then-use test: it does not guard against the
 /// filesystem changing between this call and the write (TOCTOU).
-bool isInsideDirectory(const std::string &_root, const std::string &_target)
+bool isInsideDirectory(const std::string &_root, const std::string &_target,
+    bool _allowRoot)
 {
   namespace fs = std::filesystem;
 
@@ -86,10 +90,12 @@ bool isInsideDirectory(const std::string &_root, const std::string &_target)
     return false;
 
   // lexically_relative yields a path beginning with ".." when target escapes
-  // root, and an empty path when the two have different root names (e.g. a
-  // different Windows drive). Both cases are rejected.
+  // root, "." when target resolves to root itself, and an empty path when the
+  // two have different root names (e.g. a different Windows drive).
   const fs::path rel = target.lexically_relative(root);
-  return !rel.empty() && rel.begin()->string() != "..";
+  if (rel.empty() || rel.begin()->string() == "..")
+    return false;
+  return _allowRoot || rel != ".";
 }
 }  // namespace
 
@@ -208,25 +214,41 @@ bool Zip::Extract(const std::string &_src,
 
     auto entryname = std::string(sb.name);
     common::changeFromUnixPath(entryname);
+    // Check if the entryname contains a / at the end. if so it's a directory
+    const auto pos = entryname.rfind(gz::common::separator(""));
+    const bool isDir =
+        pos != std::string::npos && pos == (entryname.size() - 1);
+
     // joinPaths leaves ".." in paths containing "://". Normalize so the
     // containment check and every filesystem call below see the same path:
     // the OS would otherwise resolve "missing/.." only after
     // createDirectories had created "missing", outside what was checked.
     std::string dst;
+    std::string parentDir;
+    bool hasFileName = false;
     try
     {
-      dst = std::filesystem::path(gz::common::joinPaths(_dst, entryname))
-          .lexically_normal().string();
+      const std::filesystem::path dstPath =
+          std::filesystem::path(gz::common::joinPaths(_dst, entryname))
+              .lexically_normal();
+      parentDir = dstPath.parent_path().string();
+      const auto entryFile = std::filesystem::path(entryname).filename();
+      const auto dstFile = dstPath.filename();
+      hasFileName = !entryFile.empty() && entryFile != "." &&
+          entryFile != ".." && !dstFile.empty() && dstFile != "." &&
+          dstFile != "..";
+      dst = dstPath.string();
     }
     catch (const std::exception &)
     {
       // Left empty and rejected below, like isInsideDirectory does.
+      dst.clear();
     }
 
     // Reject entries whose normalized path or resolved symlinks land outside
-    // _dst. Abort the whole extraction; entries already written are left on
-    // disk.
-    if (dst.empty() || !isInsideDirectory(_dst, dst))
+    // _dst (or file entries that resolve to _dst itself). Abort the whole
+    // extraction; entries already written are left on disk.
+    if (dst.empty() || !isInsideDirectory(_dst, dst, isDir))
     {
       gzerr << "Refusing to extract archive entry [" << sb.name << "] to ["
             << dst << "]: path escapes the extraction directory [" << _dst
@@ -235,9 +257,7 @@ bool Zip::Extract(const std::string &_src,
       return false;
     }
 
-    // Check if the entryname contains a / at the end. if so it's a directory
-    auto pos = entryname.rfind(gz::common::separator(""));
-    if (pos != std::string::npos && pos == (entryname.size() - 1))
+    if (isDir)
     {
       if (!gz::common::createDirectories(dst))
       {
@@ -247,6 +267,14 @@ bool Zip::Extract(const std::string &_src,
         return false;
       }
       continue;
+    }
+
+    if (!hasFileName)
+    {
+      gzerr << "Refusing to extract archive entry [" << sb.name << "] to ["
+            << dst << "]: target does not name a file" << std::endl;
+      zip_close(archive);
+      return false;
     }
 
     // weakly_canonical cannot resolve a dangling symlink, and opening one
@@ -262,9 +290,9 @@ bool Zip::Extract(const std::string &_src,
 
     // Archives are not required to contain an entry for every parent
     // directory, so make sure it exists before opening the file. dst was
-    // checked above to lie inside _dst, so its parent does too.
-    const std::string parentDir = gz::common::parentPath(dst);
-    if (!gz::common::isDirectory(parentDir) &&
+    // checked above to lie strictly inside _dst, so its parent is _dst or
+    // lies inside it (empty when _dst is "." and dst is a bare filename).
+    if (!parentDir.empty() && !gz::common::isDirectory(parentDir) &&
         !gz::common::createDirectories(parentDir))
     {
       gzerr << "Error creating directory [" << parentDir << "]. "
